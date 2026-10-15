@@ -1,0 +1,49 @@
+=== Channel -> Region mapping ===
+  FP1-F7             -> Frontal                       imp=0.793
+  F7-T7              -> Frontal                       imp=0.450
+  T7-P7              -> Temporal                      imp=0.880
+  P7-O1              -> Parietal                      imp=0.715
+  FP1-F3             -> Frontal                       imp=0.097
+  F3-C3              -> Frontal                       imp=1.000
+  C3-P3              -> Central                       imp=0.780
+  P3-O1              -> Parietal                      imp=0.806
+  FP2-F4             -> Frontal                       imp=0.131
+  F4-C4              -> Frontal                       imp=0.462
+  C4-P4              -> Central                       imp=0.380
+  P4-O2              -> Parietal                      imp=0.950
+  FP2-F8             -> Frontal                       imp=0.660
+  F8-T8              -> Frontal                       imp=0.843
+  T8-P8              -> Temporal                      imp=0.454
+  P8-O2              -> Parietal                      imp=0.233
+  FZ-CZ              -> Frontal                       imp=0.568
+  CZ-PZ              -> Central                       imp=0.065
+  P7-T7              -> Temporal                      imp=0.848
+  T7-FT9             -> Frontal-Temporal              imp=0.647
+  FT9-FT10           -> Frontal-Temporal              imp=0.777
+  FT10-T8            -> Frontal-Temporal              imp=0.363
+  T8-P8              -> Temporal                      imp=0.995
+
+=== Region aggregation ===
+  Frontal                     : 5.0043
+  Temporal                    : 3.1778
+  Parietal                    : 2.7033
+  Frontal-Temporal            : 1.7879
+  Central                     : 1.2256
+
+=== Top-10 channel table ===
+  # 1  F3-C3               Frontal                       imp=1.0000
+  # 2  T8-P8               Temporal                      imp=0.9950
+  # 3  P4-O2               Parietal                      imp=0.9499
+  # 4  T7-P7               Temporal                      imp=0.8801
+  # 5  P7-T7               Temporal                      imp=0.8483
+  # 6  F8-T8               Frontal                       imp=0.8433
+  # 7  P3-O1               Parietal                      imp=0.8057
+  # 8  FP1-F7              Frontal                       imp=0.7933
+  # 9  C3-P3               Central                       imp=0.7802
+  #10  FT9-FT10            Frontal-Temporal              imp=0.7770
+
+=== summary top_regions ===
+  Top: ['Frontal', 'Temporal', 'Parietal']
+
+Head map -> test_brain_map.png  OK
+Bonn EEG_Channel_1 -> Unknown / Non-standard

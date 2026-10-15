@@ -1,0 +1,468 @@
+"""
+train.py — Training script for EpilepsyXAI
+
+Usage:
+    python -m training.train --dataset chb --model cnn --epochs 10
+    python -m training.train --dataset chb --model lstm --epochs 10
+    python -m training.train --dataset bonn --model cnn --epochs 10
+    python -m training.train --dataset bonn --model lstm --epochs 10
+
+Notes:
+    - CHB-MIT: auto-discovers all EDF files in the CHB01 directory.
+    - Data split is by recording file, NOT by random window, to prevent
+      data leakage from overlapping windows of the same recording.
+    - New checkpoints are saved as models/{model}_{dataset}_v2.pt so
+      existing models are never overwritten until verified.
+    - Metrics include accuracy, balanced accuracy, precision, recall,
+      F1-score, and confusion matrix.
+"""
+
+import argparse
+import os
+import glob
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    accuracy_score,
+    balanced_accuracy_score,
+)
+
+from src.data_utils import make_chb_dataset, make_bonn_dataset
+from src.models import EEGCNN, EEGLSTM
+
+
+# ============================================================
+# CHB-MIT DATASET ROOTS
+# ============================================================
+
+# Primary dataset location (the full CHB01 recordings)
+CHB_DATASET_ROOT = r"D:\Final_Year_Project\Egg_dataset\chbmit\chb01"
+
+# Fallback: project-local copy used in previous versions
+CHB_FALLBACK_ROOT = os.path.join("data", "raw", "chb01")
+
+BONN_ROOT = os.path.join("data", "raw", "bonn")
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def discover_chb_files(root):
+    """
+    Return a sorted list of EDF filenames found in *root*.
+    """
+    paths = sorted(glob.glob(os.path.join(root, "chb*_*.edf")))
+    if not paths:
+        paths = sorted(glob.glob(os.path.join(root, "*.edf")))
+    if not paths:
+        raise FileNotFoundError(
+            f"No CHB-MIT EDF files found in: {root}\n"
+            "Please check the dataset path."
+        )
+    filenames = [os.path.basename(p) for p in paths]
+    print(f"\nAuto-discovered {len(filenames)} EDF files in: {root}")
+    return filenames
+
+
+def seizure_only_files(root, filenames):
+    summary_candidates = sorted(glob.glob(os.path.join(root, "*-summary.txt")))
+    if not summary_candidates:
+        return filenames
+    from src.data_utils import parse_chb_summary
+    info = parse_chb_summary(summary_candidates[0])
+    kept = [fn for fn in filenames if info.get(fn)]
+    return kept or filenames
+
+
+def recording_based_split(files, train_frac=0.70, val_frac=0.15, seed=42):
+    """
+    Split a list of recording filenames into train / val / test
+    subsets entirely by file, so no window from the same recording
+    can appear in more than one split.
+
+    Returns (train_files, val_files, test_files).
+    """
+    rng = np.random.default_rng(seed)
+    shuffled = list(files)
+    rng.shuffle(shuffled)
+
+    n = len(shuffled)
+    n_train = max(1, int(round(n * train_frac)))
+    n_val = max(1, int(round(n * val_frac)))
+
+    train_files = shuffled[:n_train]
+    val_files = shuffled[n_train:n_train + n_val]
+    test_files = shuffled[n_train + n_val:]
+
+    # Guarantee at least one test file
+    if not test_files:
+        test_files = [val_files.pop()]
+
+    print(f"\nRecording split: {len(train_files)} train | "
+          f"{len(val_files)} val | {len(test_files)} test")
+    return train_files, val_files, test_files
+
+
+def make_dataset_tensors(X, y):
+    return TensorDataset(
+        torch.tensor(X, dtype=torch.float32),
+        torch.tensor(y, dtype=torch.long),
+    )
+
+
+def evaluate(model, loader, device):
+    model.eval()
+    y_true, y_pred = [], []
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(device)
+            out = model(xb)
+            pred = out.argmax(1).cpu().numpy()
+            y_pred.extend(pred)
+            y_true.extend(yb.numpy())
+    return np.array(y_true), np.array(y_pred)
+
+
+def print_metrics(y_true, y_pred, class_names, split_name="Test"):
+    """Print a full classification report plus confusion matrix."""
+    present = sorted(set(y_true) | set(y_pred))
+    names_present = [class_names[i] for i in present if i < len(class_names)]
+
+    acc = accuracy_score(y_true, y_pred)
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+
+    print(f"\n{'='*55}")
+    print(f"{split_name} Results")
+    print(f"{'='*55}")
+    print(f"  Accuracy          : {acc:.4f}  ({acc*100:.2f}%)")
+    print(f"  Balanced Accuracy : {bal_acc:.4f}  ({bal_acc*100:.2f}%)")
+    print("\nClassification Report:")
+    print(
+        classification_report(
+            y_true,
+            y_pred,
+            labels=present,
+            target_names=names_present,
+            zero_division=0,
+        )
+    )
+    print("Confusion Matrix:")
+    print(confusion_matrix(y_true, y_pred, labels=present))
+    return acc, bal_acc
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Train CNN or LSTM on Bonn or CHB-MIT EEG data."
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=["chb", "bonn"],
+        required=True,
+        help="Dataset to train on: 'chb' (CHB-MIT CHB01) or 'bonn'.",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["cnn", "lstm"],
+        required=True,
+        help="Model architecture: 'cnn' or 'lstm'.",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=10,
+        help="Number of training epochs (default: 10).",
+    )
+    parser.add_argument(
+        "--per_class",
+        type=int,
+        default=200,
+        help="Max windows per class per recording (default: 200).",
+    )
+    parser.add_argument(
+        "--chb_root",
+        type=str,
+        default="",
+        help="Override CHB01 dataset root directory.",
+    )
+    parser.add_argument(
+        "--patients",
+        type=str,
+        default="chb01",
+        help="Comma-separated CHB-MIT patient folders, e.g. chb01,chb06.",
+    )
+    parser.add_argument(
+        "--exclude",
+        type=str,
+        default="",
+        help="Comma-separated EDF filenames to exclude (hold-out recordings).",
+    )
+    parser.add_argument(
+        "--seizure_files_only",
+        action="store_true",
+        help="Train only on recordings that contain annotated seizures.",
+    )
+    parser.add_argument(
+        "--max_files",
+        type=int,
+        default=0,
+        help="Optional cap on recordings per patient after filtering.",
+    )
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    # --------------------------------------------------------
+    # BUILD DATASET
+    # --------------------------------------------------------
+
+    if args.dataset == "chb":
+
+        # Resolve dataset root
+        if args.chb_root:
+            chb_root = args.chb_root
+        elif os.path.isdir(CHB_DATASET_ROOT):
+            chb_root = CHB_DATASET_ROOT
+        elif os.path.isdir(CHB_FALLBACK_ROOT):
+            chb_root = CHB_FALLBACK_ROOT
+        else:
+            raise FileNotFoundError(
+                f"CHB-MIT dataset not found at:\n"
+                f"  {CHB_DATASET_ROOT}\n"
+                f"  {CHB_FALLBACK_ROOT}\n"
+                "Provide --chb_root to override."
+            )
+
+        chbmit_parent = os.path.dirname(chb_root)
+        patients = [p.strip() for p in args.patients.split(",") if p.strip()]
+        exclude = {fn.strip() for fn in args.exclude.split(",") if fn.strip()}
+
+        pairs = []
+        for patient in patients:
+            patient_root = os.path.join(chbmit_parent, patient)
+            if not os.path.isdir(patient_root):
+                raise FileNotFoundError(f"Patient folder not found: {patient_root}")
+            files = discover_chb_files(patient_root)
+            if args.seizure_files_only:
+                files = seizure_only_files(patient_root, files)
+            files = [fn for fn in files if fn not in exclude]
+            if args.max_files and len(files) > args.max_files:
+                files = files[: args.max_files]
+            for fn in files:
+                pairs.append((patient_root, fn))
+            print(f"  {patient}: {len(files)} recordings")
+
+        if len(pairs) < 3:
+            raise RuntimeError("Need at least 3 CHB recordings after filtering.")
+
+        labeled = [f"{root}::{fn}" for root, fn in pairs]
+        train_ids, val_ids, test_ids = recording_based_split(labeled)
+        split_map = {f"{root}::{fn}": (root, fn) for root, fn in pairs}
+
+        def build_split(ids, name):
+            from collections import defaultdict
+            by_root = defaultdict(list)
+            for item in ids:
+                root, fn = split_map[item]
+                by_root[root].append(fn)
+            print(f"\nBuilding {name} set...")
+            Xs, ys = [], []
+            for root, fns in by_root.items():
+                X, y = make_chb_dataset(
+                    root,
+                    fns,
+                    per_class=args.per_class,
+                    target_fs=256,
+                    target_channels=23,
+                )
+                Xs.append(X)
+                ys.append(y)
+            return np.concatenate(Xs), np.concatenate(ys)
+
+        class_names = ["Interictal", "Preictal", "Ictal"]
+        X_train, y_train = build_split(train_ids, "TRAIN")
+        X_val, y_val = build_split(val_ids, "VAL")
+        X_test, y_test = build_split(test_ids, "TEST")
+
+    else:  # bonn
+        if not os.path.isdir(BONN_ROOT):
+            raise FileNotFoundError(
+                f"Bonn dataset not found at: {BONN_ROOT}"
+            )
+        class_names = ["Healthy", "Interictal", "Ictal"]
+
+        print("\nBuilding Bonn dataset...")
+        X_all, y_all = make_bonn_dataset(BONN_ROOT, per_class=args.per_class)
+
+        # For Bonn (single-channel text files), a stratified random
+        # split is acceptable because each file is a separate independent
+        # recording from distinct subjects.
+        from sklearn.model_selection import train_test_split
+
+        X_tmp, X_test, y_tmp, y_test = train_test_split(
+            X_all, y_all, test_size=0.15, stratify=y_all, random_state=42
+        )
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_tmp, y_tmp, test_size=0.176, stratify=y_tmp, random_state=42
+        )  # 0.176 ≈ 15% of original
+
+    # --------------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------------
+
+    print("\n" + "="*55)
+    print("Dataset Summary")
+    print("="*55)
+    print(f"  Train : X={X_train.shape}, y counts={np.bincount(y_train, minlength=len(class_names))}")
+    print(f"  Val   : X={X_val.shape},   y counts={np.bincount(y_val, minlength=len(class_names))}")
+    print(f"  Test  : X={X_test.shape},  y counts={np.bincount(y_test, minlength=len(class_names))}")
+
+    n_channels = X_train.shape[1]
+
+    # --------------------------------------------------------
+    # DATA LOADERS
+    # --------------------------------------------------------
+
+    train_loader = DataLoader(
+        make_dataset_tensors(X_train, y_train),
+        batch_size=32,
+        shuffle=True,
+    )
+    val_loader = DataLoader(
+        make_dataset_tensors(X_val, y_val),
+        batch_size=64,
+    )
+    test_loader = DataLoader(
+        make_dataset_tensors(X_test, y_test),
+        batch_size=64,
+    )
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    lstm_kwargs = {
+        "hidden": 64,
+        "num_layers": 2,
+        "bidirectional": True,
+        "pool": "mean",
+        "seq_len": 128,
+    }
+
+    if args.model == "cnn":
+        model = EEGCNN(n_channels, len(class_names))
+    else:
+        model = EEGLSTM(n_channels, n_classes=len(class_names), **lstm_kwargs)
+
+    model = model.to(device)
+    print(f"\nModel: {args.model.upper()} | Channels: {n_channels} | Classes: {len(class_names)}")
+    if args.model == "lstm":
+        print(f"  LSTM config: {lstm_kwargs}")
+
+    # --------------------------------------------------------
+    # CLASS-WEIGHTED LOSS
+    # --------------------------------------------------------
+
+    counts = np.bincount(y_train, minlength=len(class_names))
+    weights = counts.sum() / (len(class_names) * np.maximum(counts, 1))
+    weights_tensor = torch.tensor(weights, dtype=torch.float32).to(device)
+    criterion = nn.CrossEntropyLoss(weight=weights_tensor)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer, step_size=max(1, args.epochs // 3), gamma=0.5
+    )
+
+    # --------------------------------------------------------
+    # TRAINING LOOP
+    # --------------------------------------------------------
+
+    print(f"\nTraining for {args.epochs} epochs...")
+    best_val_bal_acc = 0.0
+    best_state = None
+
+    for epoch in range(args.epochs):
+        model.train()
+        running_loss = 0.0
+
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            out = model(xb)
+            loss = criterion(out, yb)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item()
+
+        yv, pv = evaluate(model, val_loader, device)
+        val_acc = accuracy_score(yv, pv)
+        val_bal = balanced_accuracy_score(yv, pv)
+
+        scheduler.step()
+
+        print(
+            f"  Epoch {epoch+1:>3}/{args.epochs} | "
+            f"Loss: {running_loss/max(1,len(train_loader)):.4f} | "
+            f"Val Acc: {val_acc:.4f} | "
+            f"Val Bal-Acc: {val_bal:.4f}"
+        )
+
+        if val_bal > best_val_bal_acc:
+            best_val_bal_acc = val_bal
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+    # --------------------------------------------------------
+    # RESTORE BEST MODEL & EVALUATE ON TEST SET
+    # --------------------------------------------------------
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"\nRestored best model (val balanced accuracy: {best_val_bal_acc:.4f})")
+
+    yt, pt = evaluate(model, test_loader, device)
+    test_acc, test_bal = print_metrics(yt, pt, class_names, split_name="Test")
+
+    # --------------------------------------------------------
+    # SAVE CHECKPOINT
+    # --------------------------------------------------------
+
+    os.makedirs("models", exist_ok=True)
+    out_path = f"models/{args.model}_{args.dataset}_v2.pt"
+
+    checkpoint = {
+        "model_state": model.state_dict(),
+        "input_channels": n_channels,
+        "classes": class_names,
+        "model_type": args.model,
+        "dataset": args.dataset,
+        "test_accuracy": float(test_acc),
+        "test_balanced_accuracy": float(test_bal),
+        "epochs_trained": args.epochs,
+    }
+    if args.model == "lstm":
+        checkpoint.update({
+            "lstm_hidden": lstm_kwargs["hidden"],
+            "lstm_num_layers": lstm_kwargs["num_layers"],
+            "lstm_bidirectional": lstm_kwargs["bidirectional"],
+            "lstm_pool": lstm_kwargs["pool"],
+            "lstm_seq_len": lstm_kwargs["seq_len"],
+        })
+
+    torch.save(checkpoint, out_path)
+    print(f"\nSaved checkpoint: {out_path}")
+    print(f"  Test Accuracy         : {test_acc:.4f}")
+    print(f"  Test Balanced Accuracy: {test_bal:.4f}")
+
+
+if __name__ == "__main__":
+    main()

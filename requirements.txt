@@ -1,0 +1,12 @@
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+mne
+pyedflib
+torch
+streamlit
+shap
+google-genai
+python-docx

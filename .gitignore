@@ -1,0 +1,15 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Exclude Bonn dataset from GitHub
+data/raw/bonn/
+
+# Protect API keys
+.streamlit/secrets.toml
+
+# Exclude generated Word reports
+reports/

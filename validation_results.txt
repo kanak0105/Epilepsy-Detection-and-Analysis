@@ -1,0 +1,16 @@
+PASS  src.models import
+PASS  src.data_utils import
+PASS  src.explain import
+PASS  src.brain_regions import
+PASS  src.report_generator import
+PASS  checkpoint models/cnn_bonn.pt  classes=['Healthy', 'Interictal', 'Ictal']  out=torch.Size([1, 3])
+PASS  checkpoint models/cnn_chb.pt  classes=['Interictal', 'Preictal', 'Ictal']  out=torch.Size([1, 3])
+PASS  checkpoint models/lstm_bonn.pt  classes=['Healthy', 'Interictal', 'Ictal']  out=torch.Size([1, 3])
+PASS  checkpoint models/lstm_chb.pt  classes=['Interictal', 'Preictal', 'Ictal']  out=torch.Size([1, 3])
+PASS  parse_chb_summary  42 files, 7 with seizures
+PASS  brain_regions CHB01  agg_regions=['Frontal', 'Central', 'Temporal', 'Parietal']  top=['Frontal', 'Central', 'Temporal']
+PASS  plot_brain_region_map  figure rendered OK
+PASS  Bonn channel -> 'Unknown / Non-standard'  (correct)
+PASS  explain_prediction  pred=2  OK
+PASS  create_word_report  38583 bytes
+PASS  training/train.py  importable

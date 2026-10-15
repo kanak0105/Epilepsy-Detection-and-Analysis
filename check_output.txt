@@ -1,0 +1,4 @@
+models/cnn_bonn.pt: channels=1, classes=['Healthy', 'Interictal', 'Ictal']
+models/cnn_chb.pt: channels=23, classes=['Interictal', 'Preictal', 'Ictal']
+models/lstm_bonn.pt: channels=1, classes=['Healthy', 'Interictal', 'Ictal']
+models/lstm_chb.pt: channels=23, classes=['Interictal', 'Preictal', 'Ictal']
