@@ -25,7 +25,9 @@ except Exception as e:
 try:
     from src.data_utils import (
         parse_chb_summary, bandpass_notch, zscore_window,
-        make_chb_dataset, make_bonn_dataset
+        make_chb_dataset, make_bonn_dataset,
+        list_chb_patients, align_to_canonical_chb, CANONICAL_CHB_CHANNELS,
+        DEFAULT_CHBMIT_ROOT,
     )
     ok("src.data_utils import")
 except Exception as e:
@@ -89,6 +91,34 @@ try:
     ok(f"parse_chb_summary  {len(seizures)} files, {n_with} with seizures")
 except Exception as e:
     fail("parse_chb_summary", e)
+
+# ── 3b. All-patient summaries + channel alignment ─────────────────────
+try:
+    patients, parent = list_chb_patients(DEFAULT_CHBMIT_ROOT)
+    assert patients == [f"chb{i:02d}" for i in range(1, 25)], patients
+    total_files = 0
+    total_sz = 0
+    for pid in patients:
+        summary = os.path.join(parent, pid, f"{pid}-summary.txt")
+        info = parse_chb_summary(summary)
+        total_files += len(info)
+        total_sz += sum(1 for v in info.values() if v)
+    assert total_sz > 40, f"too few seizure files parsed: {total_sz}"
+    ok(f"chb01–chb24 summaries  {len(patients)} patients, {total_files} files, {total_sz} with seizures")
+except Exception as e:
+    fail("chb01–chb24 summaries", e)
+
+try:
+    rng = np.random.default_rng(1)
+    names = ["FP1-F7", "-", "F7-T7", "T8-P8", "T8-P8-1", "UNKNOWN"]
+    data = rng.normal(size=(len(names), 128)).astype(np.float32)
+    aligned, out_names, matched = align_to_canonical_chb(data, names)
+    assert aligned.shape == (23, 128), aligned.shape
+    assert out_names == CANONICAL_CHB_CHANNELS
+    assert matched == 4, matched
+    ok(f"align_to_canonical_chb  shape={aligned.shape} matched={matched}")
+except Exception as e:
+    fail("align_to_canonical_chb", e)
 
 # ── 4. Brain-region mapping with real CHB01 channels ──────────────────
 CHB01_CH = [

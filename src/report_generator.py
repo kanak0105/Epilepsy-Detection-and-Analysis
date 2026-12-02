@@ -1057,20 +1057,50 @@ def _insert_figure(
     width=6.5
 ):
     """
-    Convert matplotlib Figure into PNG bytes and
-    insert it into the Word document.
+    Convert a figure into PNG bytes and insert it into the Word document.
+    Supports matplotlib Figure, Plotly Figure, raw bytes, and BytesIO objects.
     """
 
     image_stream = io.BytesIO()
 
-    figure.savefig(
-        image_stream,
-        format="png",
-        dpi=180,
-        bbox_inches="tight"
-    )
-
-    image_stream.seek(0)
+    if isinstance(figure, (bytes, bytearray)):
+        # Already raw PNG bytes
+        image_stream.write(figure)
+        image_stream.seek(0)
+    elif isinstance(figure, io.BytesIO):
+        figure.seek(0)
+        image_stream.write(figure.read())
+        image_stream.seek(0)
+    else:
+        # Check if it's a Plotly figure (has write_image but not savefig)
+        try:
+            import plotly.graph_objects as _go
+            if isinstance(figure, _go.Figure):
+                try:
+                    png_bytes = figure.to_image(format="png", width=1200, height=500, scale=2)
+                    image_stream.write(png_bytes)
+                    image_stream.seek(0)
+                except Exception:
+                    # kaleido not installed — skip the figure gracefully
+                    return
+            else:
+                # Assume matplotlib Figure
+                figure.savefig(
+                    image_stream,
+                    format="png",
+                    dpi=180,
+                    bbox_inches="tight"
+                )
+                image_stream.seek(0)
+        except ImportError:
+            # plotly not available — fall back to matplotlib
+            figure.savefig(
+                image_stream,
+                format="png",
+                dpi=180,
+                bbox_inches="tight"
+            )
+            image_stream.seek(0)
 
     paragraph = document.add_paragraph()
 

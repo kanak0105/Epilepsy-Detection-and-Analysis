@@ -8,16 +8,17 @@ Usage:
     python -m training.train --dataset bonn --model lstm --epochs 10
 
 Notes:
-    - CHB-MIT: auto-discovers all EDF files in the CHB01 directory.
-    - Data split is by recording file, NOT by random window, to prevent
-      data leakage from overlapping windows of the same recording.
-    - New checkpoints are saved as models/{model}_{dataset}_v2.pt so
-      existing models are never overwritten until verified.
+    - CHB-MIT: auto-discovers chb01–chb24 under the CHB-MIT root.
+    - Multi-patient CHB runs use a patient-wise train/val/test split
+      so no patient's windows appear in more than one split.
+    - New all-patient CHB checkpoints are saved as
+      models/{model}_chb_all.pt and do not overwrite cnn_chb.pt / lstm_chb.pt.
     - Metrics include accuracy, balanced accuracy, precision, recall,
       F1-score, and confusion matrix.
 """
 
 import argparse
+import json
 import os
 import glob
 import numpy as np
@@ -31,7 +32,15 @@ from sklearn.metrics import (
     balanced_accuracy_score,
 )
 
-from src.data_utils import make_chb_dataset, make_bonn_dataset
+from src.data_utils import (
+    make_chb_dataset,
+    make_bonn_dataset,
+    list_chb_patients,
+    discover_chb_edf_files,
+    find_chb_summary,
+    parse_chb_summary,
+    DEFAULT_CHBMIT_ROOT,
+)
 from src.models import EEGCNN, EEGLSTM
 
 
@@ -39,8 +48,8 @@ from src.models import EEGCNN, EEGLSTM
 # CHB-MIT DATASET ROOTS
 # ============================================================
 
-# Primary dataset location (the full CHB01 recordings)
-CHB_DATASET_ROOT = r"D:\Final_Year_Project\Egg_dataset\chbmit\chb01"
+# Primary dataset location (full CHB-MIT corpus, chb01–chb24)
+CHB_DATASET_ROOT = DEFAULT_CHBMIT_ROOT
 
 # Fallback: project-local copy used in previous versions
 CHB_FALLBACK_ROOT = os.path.join("data", "raw", "chb01")
@@ -70,13 +79,47 @@ def discover_chb_files(root):
 
 
 def seizure_only_files(root, filenames):
-    summary_candidates = sorted(glob.glob(os.path.join(root, "*-summary.txt")))
-    if not summary_candidates:
+    summary_path = find_chb_summary(root)
+    if not summary_path:
         return filenames
-    from src.data_utils import parse_chb_summary
-    info = parse_chb_summary(summary_candidates[0])
+    info = parse_chb_summary(summary_path)
     kept = [fn for fn in filenames if info.get(fn)]
     return kept or filenames
+
+
+def patient_wise_split(patients, train_frac=0.70, val_frac=0.15, seed=42):
+    """
+    Split patient IDs so every recording from a given patient stays
+    in exactly one of train / val / test.
+    """
+    rng = np.random.default_rng(seed)
+    shuffled = list(patients)
+    rng.shuffle(shuffled)
+
+    n = len(shuffled)
+    if n < 3:
+        raise RuntimeError(
+            "Patient-wise split requires at least 3 patients to avoid leakage."
+        )
+
+    n_train = max(1, int(round(n * train_frac)))
+    n_val = max(1, int(round(n * val_frac)))
+    if n_train + n_val >= n:
+        n_train = max(1, n - 2)
+        n_val = 1
+
+    train_p = shuffled[:n_train]
+    val_p = shuffled[n_train:n_train + n_val]
+    test_p = shuffled[n_train + n_val:]
+    if not test_p:
+        test_p = [val_p.pop()]
+
+    print(f"\nPatient-wise split: {len(train_p)} train | "
+          f"{len(val_p)} val | {len(test_p)} test")
+    print("  Train patients:", ", ".join(sorted(train_p)))
+    print("  Val patients  :", ", ".join(sorted(val_p)))
+    print("  Test patients :", ", ".join(sorted(test_p)))
+    return train_p, val_p, test_p
 
 
 def recording_based_split(files, train_frac=0.70, val_frac=0.15, seed=42):
@@ -168,7 +211,7 @@ def main():
         "--dataset",
         choices=["chb", "bonn"],
         required=True,
-        help="Dataset to train on: 'chb' (CHB-MIT CHB01) or 'bonn'.",
+        help="Dataset to train on: 'chb' (CHB-MIT chb01–chb24) or 'bonn'.",
     )
     parser.add_argument(
         "--model",
@@ -192,13 +235,19 @@ def main():
         "--chb_root",
         type=str,
         default="",
-        help="Override CHB01 dataset root directory.",
+        help="CHB-MIT root containing chb01–chb24 (or a single patient folder).",
     )
     parser.add_argument(
         "--patients",
         type=str,
-        default="chb01",
-        help="Comma-separated CHB-MIT patient folders, e.g. chb01,chb06.",
+        default="all",
+        help="Comma-separated patient folders, or 'all' for chb01–chb24.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="",
+        help="Checkpoint path. CHB defaults to models/{model}_chb_all.pt.",
     )
     parser.add_argument(
         "--exclude",
@@ -243,56 +292,64 @@ def main():
                 "Provide --chb_root to override."
             )
 
-        chbmit_parent = os.path.dirname(chb_root)
-        patients = [p.strip() for p in args.patients.split(",") if p.strip()]
-        exclude = {fn.strip() for fn in args.exclude.split(",") if fn.strip()}
+        requested = None
+        if args.patients.strip().lower() not in {"all", "*"}:
+            requested = [p.strip() for p in args.patients.split(",") if p.strip()]
 
-        pairs = []
+        patients, chbmit_parent = list_chb_patients(chb_root, requested)
+        if not patients:
+            raise FileNotFoundError(
+                f"No CHB-MIT patient folders found under: {chb_root}"
+            )
+        print(f"CHB-MIT patients ({len(patients)}): {', '.join(patients)}")
+
+        exclude = {fn.strip() for fn in args.exclude.split(",") if fn.strip()}
+        files_by_patient = {}
         for patient in patients:
             patient_root = os.path.join(chbmit_parent, patient)
-            if not os.path.isdir(patient_root):
-                raise FileNotFoundError(f"Patient folder not found: {patient_root}")
-            files = discover_chb_files(patient_root)
+            files = discover_chb_edf_files(patient_root)
             if args.seizure_files_only:
                 files = seizure_only_files(patient_root, files)
             files = [fn for fn in files if fn not in exclude]
             if args.max_files and len(files) > args.max_files:
                 files = files[: args.max_files]
-            for fn in files:
-                pairs.append((patient_root, fn))
+            files_by_patient[patient] = files
             print(f"  {patient}: {len(files)} recordings")
 
-        if len(pairs) < 3:
-            raise RuntimeError("Need at least 3 CHB recordings after filtering.")
+        usable = [p for p, fns in files_by_patient.items() if fns]
+        if len(usable) < 3:
+            raise RuntimeError(
+                "Need at least 3 CHB-MIT patients with recordings after filtering."
+            )
 
-        labeled = [f"{root}::{fn}" for root, fn in pairs]
-        train_ids, val_ids, test_ids = recording_based_split(labeled)
-        split_map = {f"{root}::{fn}": (root, fn) for root, fn in pairs}
+        train_p, val_p, test_p = patient_wise_split(usable)
 
-        def build_split(ids, name):
-            from collections import defaultdict
-            by_root = defaultdict(list)
-            for item in ids:
-                root, fn = split_map[item]
-                by_root[root].append(fn)
+        def build_patient_split(patient_ids, name):
             print(f"\nBuilding {name} set...")
             Xs, ys = [], []
-            for root, fns in by_root.items():
+            for patient in patient_ids:
+                patient_root = os.path.join(chbmit_parent, patient)
+                fns = files_by_patient[patient]
+                if not fns:
+                    continue
                 X, y = make_chb_dataset(
-                    root,
+                    patient_root,
                     fns,
                     per_class=args.per_class,
                     target_fs=256,
                     target_channels=23,
+                    patient_id=patient,
                 )
                 Xs.append(X)
                 ys.append(y)
+            if not Xs:
+                raise RuntimeError(f"No windows created for {name} split.")
             return np.concatenate(Xs), np.concatenate(ys)
 
         class_names = ["Interictal", "Preictal", "Ictal"]
-        X_train, y_train = build_split(train_ids, "TRAIN")
-        X_val, y_val = build_split(val_ids, "VAL")
-        X_test, y_test = build_split(test_ids, "TEST")
+        X_train, y_train = build_patient_split(train_p, "TRAIN")
+        X_val, y_val = build_patient_split(val_p, "VAL")
+        X_test, y_test = build_patient_split(test_p, "TEST")
 
     else:  # bonn
         if not os.path.isdir(BONN_ROOT):
@@ -437,7 +494,12 @@ def main():
     # --------------------------------------------------------
 
     os.makedirs("models", exist_ok=True)
-    out_path = f"models/{args.model}_{args.dataset}_v2.pt"
+    if args.output:
+        out_path = args.output
+    elif args.dataset == "chb":
+        out_path = f"models/{args.model}_chb_all.pt"
+    else:
+        out_path = f"models/{args.model}_{args.dataset}_v2.pt"
 
     checkpoint = {
         "model_state": model.state_dict(),
@@ -457,11 +519,34 @@ def main():
             "lstm_pool": lstm_kwargs["pool"],
             "lstm_seq_len": lstm_kwargs["seq_len"],
         })
+    if args.dataset == "chb":
+        checkpoint["patient_split"] = {
+            "train": sorted(train_p),
+            "val": sorted(val_p),
+            "test": sorted(test_p),
+        }
+        checkpoint["chb_root"] = chb_root
+        checkpoint["patients"] = patients
 
     torch.save(checkpoint, out_path)
     print(f"\nSaved checkpoint: {out_path}")
     print(f"  Test Accuracy         : {test_acc:.4f}")
     print(f"  Test Balanced Accuracy: {test_bal:.4f}")
+
+    if args.dataset == "chb":
+        os.makedirs(os.path.join("reports", "chb_all_patients"), exist_ok=True)
+        split_path = os.path.join(
+            "reports", "chb_all_patients", f"{args.model}_chb_all_split.json"
+        )
+        with open(split_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "checkpoint": out_path,
+                "patient_split": checkpoint.get("patient_split"),
+                "test_accuracy": float(test_acc),
+                "test_balanced_accuracy": float(test_bal),
+                "epochs_trained": args.epochs,
+            }, f, indent=2)
+        print(f"  Split report: {split_path}")
 
 
 if __name__ == "__main__":

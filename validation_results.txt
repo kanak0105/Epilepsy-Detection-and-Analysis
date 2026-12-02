@@ -8,9 +8,11 @@ PASS  checkpoint models/cnn_chb.pt  classes=['Interictal', 'Preictal', 'Ictal'] 
 PASS  checkpoint models/lstm_bonn.pt  classes=['Healthy', 'Interictal', 'Ictal']  out=torch.Size([1, 3])
 PASS  checkpoint models/lstm_chb.pt  classes=['Interictal', 'Preictal', 'Ictal']  out=torch.Size([1, 3])
 PASS  parse_chb_summary  42 files, 7 with seizures
+PASS  chb01–chb24 summaries  24 patients, 676 files, 141 with seizures
+PASS  align_to_canonical_chb  shape=(23, 128) matched=4
 PASS  brain_regions CHB01  agg_regions=['Frontal', 'Central', 'Temporal', 'Parietal']  top=['Frontal', 'Central', 'Temporal']
 PASS  plot_brain_region_map  figure rendered OK
 PASS  Bonn channel -> 'Unknown / Non-standard'  (correct)
 PASS  explain_prediction  pred=2  OK
-PASS  create_word_report  38583 bytes
+PASS  create_word_report  38584 bytes
 PASS  training/train.py  importable

@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import shap
 import matplotlib.pyplot as plt
+import plotly.graph_objects as go
 
 
 # ============================================================
@@ -571,55 +572,58 @@ def plot_prediction_probabilities(
     class_names
 ):
     """
-    Plot model prediction probabilities.
+    Plot model prediction probabilities as a dark-themed Plotly
+    bar chart matching the Confidence Timeline style.
+    Returns a plotly.graph_objects.Figure.
     """
 
-    probabilities = np.asarray(
-        probabilities
-    )
+    probabilities = np.asarray(probabilities, dtype=np.float32)
 
-    fig, ax = plt.subplots(
-        figsize=(8, 5)
-    )
+    color_map = {
+        "Ictal":      "#f43f5e",
+        "Preictal":   "#f59e0b",
+        "Interictal": "#3b82f6",
+        "Healthy":    "#10b981",
+    }
+    colors = [color_map.get(cls, "#6366f1") for cls in class_names]
 
-    bars = ax.bar(
-        class_names,
-        probabilities
-    )
-
-    ax.set_title(
-        "Model Prediction Probabilities"
-    )
-
-    ax.set_ylabel(
-        "Probability"
-    )
-
-    ax.set_ylim(
-        0,
-        1
-    )
-
-    ax.grid(
-        axis="y",
-        alpha=0.3
-    )
-
-    # Display percentage above each bar
-    for bar, probability in zip(
-        bars,
-        probabilities
-    ):
-
-        ax.text(
-            bar.get_x()
-            + bar.get_width() / 2,
-            probability + 0.02,
-            f"{probability * 100:.1f}%",
-            ha="center"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=list(class_names),
+            y=(probabilities * 100).tolist(),
+            text=[f"{v * 100:.1f}%" for v in probabilities],
+            textposition="outside",
+            marker=dict(color=colors, cornerradius=8),
+            hovertemplate="<b>State: %{x}</b><br>Probability: <b>%{y:.2f}%</b><extra></extra>",
         )
+    )
 
-    fig.tight_layout()
+    fig.update_layout(
+        title="<b>AI Prediction Confidence — Representative Window</b>",
+        xaxis_title="Detected State",
+        yaxis_title="Probability (%)",
+        yaxis=dict(range=[0, 115]),
+        showlegend=False,
+        height=400,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(15,23,42,0.4)",
+        font=dict(color="#cbd5e1", family="Inter, sans-serif"),
+        margin=dict(l=45, r=25, t=55, b=45),
+        hoverlabel=dict(
+            bgcolor="#1e293b",
+            bordercolor="#475569",
+            font=dict(color="#f8fafc", size=13),
+        ),
+    )
+    fig.update_xaxes(
+        gridcolor="rgba(148,163,184,0.1)",
+        zerolinecolor="rgba(148,163,184,0.1)",
+    )
+    fig.update_yaxes(
+        gridcolor="rgba(148,163,184,0.1)",
+        zerolinecolor="rgba(148,163,184,0.1)",
+    )
 
     return fig
 

@@ -26,6 +26,8 @@ from src.models import EEGCNN, EEGLSTM
 from src.data_utils import (
     bandpass_notch,
     zscore_window,
+    align_to_canonical_chb,
+    CANONICAL_CHB_CHANNELS,
 )
 from src.explain import (
     explain_prediction,
@@ -471,13 +473,34 @@ def read_edf_eeg(uploaded_file):
 
     try:
         raw = mne.io.read_raw_edf(temp_path, preload=True, verbose=False)
-        keep_indices = [idx for idx, name in enumerate(raw.ch_names) if name != "-"]
+
+        # Strip dummy / non-EEG channels that appear in chb12, chb17, etc.
+        # MNE renames duplicate '-' to '-0', '-1'; all normalize to None.
+        from src.data_utils import normalize_chb_channel_name
+        keep_indices = [
+            idx for idx, name in enumerate(raw.ch_names)
+            if normalize_chb_channel_name(name) is not None
+        ]
         if not keep_indices:
-            raise ValueError("No valid EEG channels found.")
+            # Fall back: keep everything if the above strips too aggressively
+            keep_indices = list(range(len(raw.ch_names)))
 
         data = raw.get_data(picks=keep_indices)
         channel_names = [raw.ch_names[idx] for idx in keep_indices]
         sampling_rate = float(raw.info["sfreq"])
+        data = data.astype(np.float32)
+        if len(channel_names) > 1:
+            data, channel_names, n_matched = align_to_canonical_chb(
+                data, channel_names, CANONICAL_CHB_CHANNELS
+            )
+            # Accept any EDF with ≥4 matched CHB-MIT bipolar channels.
+            # Patients like chb12/chb17 have fewer named channels but are
+            # still valid; zero-padded channels are handled in alignment.
+            if n_matched < 4:
+                raise ValueError(
+                    f"Only {n_matched} CHB-MIT bipolar channels could be matched. "
+                    "Upload a CHB-MIT (chb01–chb24) or compatible 10-20 bipolar EDF recording."
+                )
         return data.astype(np.float32), channel_names, sampling_rate
     finally:
         if os.path.exists(temp_path):
@@ -493,7 +516,9 @@ def preprocess_eeg(data, original_sampling_rate):
         new_samples = int(round(data.shape[1] * TARGET_SAMPLING_RATE / original_sampling_rate))
         data = resample(data, new_samples, axis=1).astype(np.float32)
 
-    data = bandpass_notch(data, TARGET_SAMPLING_RATE)
+    # Bonn (1 ch) uses 50 Hz mains; CHB-MIT (US) uses 60 Hz.
+    notch_hz = 50 if data.shape[0] == 1 else 60
+    data = bandpass_notch(data, TARGET_SAMPLING_RATE, notch_hz=notch_hz)
     return data.astype(np.float32)
 
 
@@ -811,6 +836,21 @@ def create_probability_timeline(probabilities, class_names):
         time = time[indices]
         probs = probs[indices]
 
+    # Apply a visual smoothing pass so lines stay clean on long recordings.
+    # Uses a Gaussian-weighted kernel to avoid edge artefacts.
+    vis_n = len(probs)
+    vis_k = max(3, min(31, vis_n // 25) | 1)   # odd, 3–31 windows, ~4% of data
+    if vis_n >= vis_k:
+        import scipy.ndimage as _nd
+        sigma = vis_k / 4.0
+        smoothed_probs = np.stack(
+            [_nd.gaussian_filter1d(probs[:, i].astype(np.float64), sigma=sigma) for i in range(probs.shape[1])],
+            axis=1,
+        ).astype(np.float32)
+        # Re-normalise so rows still sum to 100 %
+        row_sums = smoothed_probs.sum(axis=1, keepdims=True).clip(1e-6, None)
+        probs = (smoothed_probs / row_sums)
+
     fig = go.Figure()
     color_map = {"Ictal": "#f43f5e", "Preictal": "#f59e0b", "Interictal": "#3b82f6", "Healthy": "#10b981"}
 
@@ -823,7 +863,7 @@ def create_probability_timeline(probabilities, class_names):
                 y=values,
                 mode="lines",
                 name=class_name,
-                line=dict(color=color, width=2.2),
+                line=dict(color=color, width=2.5),
                 hovertemplate=f"<b>{class_name}</b><br>Time: %{{x:.1f}} s<br>Probability: <b>%{{y:.1f}}%</b><extra></extra>",
             )
         )
@@ -1028,9 +1068,14 @@ if page == "🏠 Dashboard":
     st.markdown(
         """
         1. Click **📊 Upload EEG File Now** below (or select from left sidebar).
-        2. Upload an EEG recording file (`.edf` or `.txt`).
-        3. Click **Analyze EEG** to process signals with Deep Learning (CNN) & SHAP Explainable AI.
+        2. Upload an EEG recording file (`.edf` for CHB-MIT chb01–chb24, or `.txt` for Bonn).
+        3. Click **Analyze EEG** to process signals with Deep Learning (CNN/LSTM) & SHAP Explainable AI.
         4. View results and download your formatted report!
+
+        **Supported datasets**
+        - 📂 **CHB-MIT** (chb01–chb24): Multi-channel 23-ch bipolar `.edf` recordings. Patients with
+          additional channels (chb12–chb22) are automatically trimmed to the canonical montage.
+        - 📂 **Bonn**: Single-channel `.txt` EEG files (sets Z, O, N, F, S).
         """
     )
 
@@ -1052,6 +1097,61 @@ if page == "🏠 Dashboard":
             })
         st.dataframe(pd.DataFrame(history_data), use_container_width=True, hide_index=True)
 
+    # ── CHB-MIT all-patient evaluation results (if previously run) ──────────
+    _eval_json = os.path.join("reports", "chb_all_patients", "evaluation_results.json")
+    if os.path.isfile(_eval_json):
+        import json as _json
+        st.divider()
+        st.subheader("📊 CHB-MIT Multi-Patient Model Evaluation (chb01–chb24)")
+        st.caption(
+            "Results from `python -m training.evaluate_chb_all`. "
+            "Bonn models were **not** loaded or modified."
+        )
+        try:
+            with open(_eval_json, "r", encoding="utf-8") as _f:
+                _eval_data = _json.load(_f)
+
+            for _item in _eval_data:
+                _model_label = _item.get("model", "Unknown model")
+                _mtype = _item.get("model_type", "").upper()
+                with st.expander(f"🔬 {_model_label} ({_mtype}) — Corpus-wide results", expanded=False):
+                    _ec1, _ec2, _ec3, _ec4, _ec5 = st.columns(5)
+                    _ec1.metric("Windows", _item.get("window_count", "N/A"))
+                    _ec2.metric("Accuracy", f"{_item.get('accuracy', 0)*100:.2f}%")
+                    _ec3.metric("Balanced Acc.", f"{_item.get('balanced_accuracy', 0)*100:.2f}%")
+                    _ec4.metric("Macro F1", f"{_item.get('macro_f1', 0):.4f}")
+                    _ec5.metric("Macro Recall", f"{_item.get('macro_recall', 0):.4f}")
+
+                    _pp = _item.get("per_patient", {})
+                    if _pp:
+                        _rows = []
+                        for _pid in sorted(_pp.keys()):
+                            _m = _pp[_pid]
+                            _rows.append({
+                                "Patient": _pid,
+                                "Windows": _m.get("window_count", 0),
+                                "Accuracy": f"{_m.get('accuracy', 0)*100:.1f}%",
+                                "Balanced Acc.": f"{_m.get('balanced_accuracy', 0)*100:.1f}%",
+                                "Macro Precision": f"{_m.get('macro_precision', 0):.4f}",
+                                "Macro Recall": f"{_m.get('macro_recall', 0):.4f}",
+                                "Macro F1": f"{_m.get('macro_f1', 0):.4f}",
+                            })
+                        st.dataframe(
+                            pd.DataFrame(_rows),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                    _note = _item.get("evaluation_note", "")
+                    if _note:
+                        st.info(f"ℹ️ **Evaluation note:** {_note}")
+
+                    _skipped = _item.get("patients_skipped", [])
+                    if _skipped:
+                        st.warning(f"⚠️ Skipped patients: {_skipped}")
+
+        except Exception as _e:
+            st.warning(f"Could not load CHB-MIT evaluation results: {_e}")
 
 # ============================================================
 # PAGE 2: UPLOAD & ANALYZE
@@ -1061,6 +1161,18 @@ elif page == "📊 Upload & Analyze":
     st.title("📊 Upload & Analyze EEG Signal")
     st.write("Select an EEG data file to perform automated seizure detection and explainability analysis.")
 
+    st.markdown(
+        """
+        <div class="explanation-box">
+            <strong>📂 Supported file formats:</strong><br>
+            &bull; <strong>CHB-MIT (.edf)</strong> — All 24 patients (chb01–chb24) supported. Files with extra
+            channels (chb12–chb22, chb15, chb18, chb19) are automatically aligned to the 23-channel bipolar montage.<br>
+            &bull; <strong>Bonn (.txt)</strong> — Single-channel text files from sets Z, O, N, F, S.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     uploaded_file = st.file_uploader("Upload EEG File (.edf or .txt)", type=["edf", "txt"])
 
     if uploaded_file is None:
@@ -1068,6 +1180,11 @@ elif page == "📊 Upload & Analyze":
     else:
         st.success(f"File Selected: **{uploaded_file.name}**")
         extension = os.path.splitext(uploaded_file.name)[1].lower()
+
+        # Detect CHB-MIT patient ID from filename (e.g. chb12_01.edf → chb12)
+        import re as _re
+        _pid_match = _re.match(r"(chb\d{2})", uploaded_file.name.lower())
+        detected_patient = _pid_match.group(1).upper() if _pid_match else None
 
         # Preview Data Information
         try:
@@ -1079,25 +1196,31 @@ elif page == "📊 Upload & Analyze":
             n_chans = preview_data.shape[0]
             duration_sec = preview_data.shape[1] / preview_sf
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Channels Detected", n_chans)
-            c2.metric("Sampling Frequency", f"{preview_sf:.1f} Hz")
-            c3.metric("Recording Duration", format_time(duration_sec))
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Channels (aligned)", n_chans)
+            c2.metric("Sampling Rate", f"{preview_sf:.1f} Hz")
+            c3.metric("Duration", format_time(duration_sec))
             c4.metric("Format", extension.upper().replace(".", ""))
+            c5.metric("Detected Patient", detected_patient if detected_patient else "N/A")
 
             if n_chans == 1:
-                st.success("Single-channel EEG detected (Bonn dataset configuration).")
-            elif n_chans == 23:
-                st.success("23-channel EEG detected (CHB-MIT pediatric dataset configuration).")
+                st.success("✅ Single-channel EEG detected — routing to **Bonn** model (Healthy / Interictal / Ictal).")
             else:
-                st.warning(
-                    f"⚠️ {n_chans}-channel EEG detected. The pre-trained models expect "
-                    "1 channel (Bonn) or 23 channels (CHB-MIT).\n"
-                    "Routing will be attempted but channel mismatch may occur."
+                patient_note = f" | Patient: **{detected_patient}**" if detected_patient else ""
+                st.success(
+                    f"✅ {n_chans}-channel EEG aligned to CHB-MIT 23-ch bipolar montage{patient_note}. "
+                    "Routing to **CHB-MIT** model (Interictal / Preictal / Ictal)."
                 )
 
         except Exception as err:
             st.error(f"Could not parse the uploaded EEG file: {err}")
+            if "matched" in str(err).lower() or "channels" in str(err).lower():
+                st.info(
+                    "ℹ️ **EDF format note:** EpilepsyXAI supports CHB-MIT recordings with at least 4 recognized "
+                    "bipolar channels from the standard 10-20 montage. All 24 CHB-MIT patients are supported. "
+                    "Patients chb15, chb18, and chb19 use a slightly different montage; their files are "
+                    "zero-padded to the 23-channel canonical layout automatically."
+                )
             st.stop()
 
         st.divider()
@@ -1155,11 +1278,14 @@ elif page == "📊 Upload & Analyze":
 
                     arch = st.session_state.get("selected_arch", "cnn")
 
-                    # Prefer v2 checkpoint (newly trained); fall back to original
-                    v2_path = f"models/{arch}_{model_key}_v2.pt"
-                    orig_path = f"models/{arch}_{model_key}.pt"
-                    model_path = v2_path if os.path.exists(v2_path) else orig_path
-
+                    # Prefer all-patient CHB checkpoints, then v2, then original.
+                    candidate_paths = [
+                        f"models/{arch}_{model_key}_all.pt",
+                        f"models/{arch}_{model_key}_v2.pt",
+                        f"models/{arch}_{model_key}.pt",
+                    ]
+                    model_path = next((p for p in candidate_paths if os.path.exists(p)), candidate_paths[-1])
+                    
                     if not os.path.exists(model_path):
                         raise FileNotFoundError(
                             f"No model checkpoint found at {model_path}. "
@@ -1188,7 +1314,13 @@ elif page == "📊 Upload & Analyze":
                     windows = align_windows_to_model(windows, expected_channels)
                     probabilities = predict_windows(model, windows, device)
                     # LSTM outputs flicker on long CHB files; smooth then majority-vote.
-                    kernel = 7 if arch == "lstm" else 5
+                    # For CNN on long recordings, use a larger kernel proportional to recording length.
+                    n_windows = len(probabilities)
+                    if arch == "lstm":
+                        kernel = 7
+                    else:
+                        # Scale CNN smoothing with recording length: ~15s window for short, ~30s for long
+                        kernel = max(7, min(21, n_windows // 40))
                     smoothed_probabilities = smooth_probabilities(probabilities, kernel_windows=kernel)
                     _, vote_frac, predicted_class = summarize_window_votes(
                         smoothed_probabilities, class_names
@@ -1360,9 +1492,13 @@ elif page == "📊 Upload & Analyze":
 
                     xai_pngs = {}
                     for fig_key, fig_obj in (xai_figures or {}).items():
-                        png = matplotlib_to_png(fig_obj)
-                        if png:
-                            xai_pngs[fig_key] = png
+                        # "probabilities" is now a Plotly figure — keep as-is
+                        if fig_key == "probabilities":
+                            xai_pngs[fig_key] = fig_obj
+                        else:
+                            png = matplotlib_to_png(fig_obj)
+                            if png:
+                                xai_pngs[fig_key] = png
                     head_map_png = matplotlib_to_png(head_map_fig)
 
                     analysis_result = {
@@ -1809,14 +1945,24 @@ elif page == "🔍 Explainable AI (XAI)":
                     _show_xai_fig("#### SHAP Temporal Importance", x_figs["time_importance"])
                 if "shap_heatmap" in x_figs:
                     _show_xai_fig("#### SHAP Channel \u00d7 Time Heatmap", x_figs["shap_heatmap"])
+                if "probabilities" in x_figs:
+                    prob_fig = x_figs["probabilities"]
+                    st.markdown("#### AI Prediction Confidence — Representative Window")
+                    import plotly.graph_objects as _go
+                    if isinstance(prob_fig, _go.Figure):
+                        st.plotly_chart(prob_fig, use_container_width=True, key="xai_prob_chart")
+                    elif isinstance(prob_fig, (bytes, bytearray)):
+                        st.image(prob_fig, use_container_width=True)
+                    else:
+                        st.pyplot(prob_fig, use_container_width=True)
 
         st.divider()
         st.button(
-            "\U0001f4c4 Proceed to Download Word Report",
+            "📄 Proceed to Download Word Report",
             type="primary",
             use_container_width=True,
             on_click=navigate_to,
-            args=("\U0001f4c4 Download Report",),
+            args=("📄 Download Report",),
         )
 
 
